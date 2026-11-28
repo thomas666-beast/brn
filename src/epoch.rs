@@ -232,6 +232,178 @@ fn disabled_error() -> io::Error {
     io::Error::other("application-key epoch is disabled")
 }
 
+fn expired_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "application-key epoch expired; reconnect with fresh keys",
+    )
+}
+
+impl KeyEpoch {
+    /// Splits this epoch into independently owned directional halves.
+    ///
+    /// Each half owns exactly one directional key and its counter. Both
+    /// keep this epoch's expiration, and neither counter is reset: the
+    /// sequence numbers consumed by key confirmation stay consumed.
+    ///
+    /// This epoch is consumed. Nothing recreates a key owner.
+    pub(crate) fn into_halves(mut self) -> io::Result<(EpochSender, EpochReceiver)> {
+        self.ensure_live_at(Instant::now())?;
+
+        let expires_at = self.expires_at;
+        let keys = self.keys.take().ok_or_else(disabled_error)?;
+
+        Ok((
+            EpochSender {
+                sealer: Some(keys.sender),
+                expires_at,
+            },
+            EpochReceiver {
+                opener: Some(keys.receiver),
+                expires_at,
+            },
+        ))
+    }
+}
+
+/// Owns the sending key and counter of a split epoch.
+///
+/// Not Clone or Copy. A sealing error, observed expiration, or explicit
+/// disablement drops the key owner permanently.
+#[derive(Debug)]
+pub(crate) struct EpochSender {
+    sealer: Option<MessageSealer>,
+    expires_at: Instant,
+}
+
+impl EpochSender {
+    pub(crate) fn seal(
+        &mut self,
+        purpose: MessagePurpose,
+        plaintext: &[u8],
+        now: Instant,
+    ) -> io::Result<SealedMessage> {
+        self.ensure_live_at(now)?;
+
+        let result = self
+            .sealer
+            .as_mut()
+            .ok_or_else(disabled_error)?
+            .seal(purpose, plaintext);
+
+        if result.is_err() {
+            self.disable();
+        }
+
+        result
+    }
+
+    /// Remaining (plaintext bytes, messages). Both are zero once disabled.
+    pub(crate) fn remaining_capacity(&self) -> (u64, u64) {
+        match self.sealer.as_ref() {
+            Some(sealer) => sealer.remaining_capacity(),
+            None => (0, 0),
+        }
+    }
+
+    /// Format limit for one sealed body. Not remaining key capacity.
+    pub(crate) fn max_application_payload_len(&self) -> io::Result<usize> {
+        self.sealer
+            .as_ref()
+            .ok_or_else(disabled_error)?
+            .max_application_payload_len()
+    }
+
+    pub(crate) fn remaining_lifetime(&self, now: Instant) -> Duration {
+        self.expires_at.saturating_duration_since(now)
+    }
+
+    /// Permanently drops the sending key owner.
+    pub(crate) fn disable(&mut self) {
+        drop(self.sealer.take());
+    }
+
+    fn ensure_live_at(&mut self, now: Instant) -> io::Result<()> {
+        if self.sealer.is_none() {
+            return Err(disabled_error());
+        }
+
+        if now >= self.expires_at {
+            self.disable();
+            return Err(expired_error());
+        }
+
+        Ok(())
+    }
+}
+
+/// Owns the receiving key and expected sequence of a split epoch.
+///
+/// Not Clone or Copy. Any authentication or format failure, observed
+/// expiration, or explicit disablement drops the key owner permanently.
+#[derive(Debug)]
+pub(crate) struct EpochReceiver {
+    opener: Option<MessageOpener>,
+    expires_at: Instant,
+}
+
+impl EpochReceiver {
+    pub(crate) fn open(
+        &mut self,
+        body: &[u8],
+        expected_purpose: MessagePurpose,
+        now: Instant,
+    ) -> io::Result<OpenedMessage> {
+        self.ensure_live_at(now)?;
+
+        let result = self
+            .opener
+            .as_mut()
+            .ok_or_else(disabled_error)?
+            .open(body, expected_purpose);
+
+        if result.is_err() {
+            self.disable();
+        }
+
+        result
+    }
+
+    /// Permanently drops the receiving key owner.
+    pub(crate) fn disable(&mut self) {
+        drop(self.opener.take());
+    }
+
+    fn ensure_live_at(&mut self, now: Instant) -> io::Result<()> {
+        if self.opener.is_none() {
+            return Err(disabled_error());
+        }
+
+        if now >= self.expires_at {
+            self.disable();
+            return Err(expired_error());
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl KeyEpoch {
+    pub(crate) fn set_expiry_for_test(&mut self, expires_at: Instant) {
+        self.expires_at = expires_at;
+    }
+}
+
+#[cfg(test)]
+impl EpochSender {
+    pub(crate) fn restrict_plaintext_capacity_for_test(&mut self, remaining: u64) {
+        if let Some(sealer) = self.sealer.as_mut() {
+            sealer.restrict_plaintext_capacity_for_test(remaining);
+        }
+    }
+}
+
 #[cfg(test)]
 impl KeyEpoch {
     pub(crate) fn restrict_capacity_for_test(

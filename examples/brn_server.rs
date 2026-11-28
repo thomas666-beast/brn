@@ -4,6 +4,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use brn::{AuthenticationError, Authenticator, ClientIdentity, ConnectionTimeouts, Server};
 
 const ADDRESS: &str = "127.0.0.1:7443";
@@ -16,7 +17,7 @@ struct DemoAuthenticator;
 
 impl Authenticator for DemoAuthenticator {
     fn authenticate(&self, credentials: &[u8]) -> Result<ClientIdentity, AuthenticationError> {
-        if credentials != DEMO_CREDENTIAL {
+        if verify_slices_are_equal(credentials, DEMO_CREDENTIAL).is_err() {
             // Coarse fail-closed result for this demonstration.
             // A production verifier should use the appropriate
             // authentication errors and credential-verification logic.
@@ -64,7 +65,7 @@ fn handle_connection(server: &Server, socket: TcpStream) -> io::Result<()> {
         let mut message_number = 0usize;
 
         loop {
-            let request = ready.receive_request(Duration::from_secs(30))?;
+            let request = ready.receive_request(Duration::from_secs(120))?;
 
             message_number += 1;
 

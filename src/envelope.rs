@@ -23,6 +23,12 @@ pub(crate) enum MessagePurpose {
     KeyConfirmation = 1,
     Request = 2,
     Response = 3,
+    /// Full-duplex live-session traffic. Valid in both directions.
+    ///
+    /// The live message type (data, ping, pong, close) is carried inside
+    /// the encrypted plaintext, so it is authenticated and not visible
+    /// on the wire.
+    Live = 4,
 }
 
 /// Structurally validated metadata, not yet cryptographically verified.
@@ -47,6 +53,7 @@ impl EnvelopeHeader {
             MessagePurpose::KeyConfirmation => true,
             MessagePurpose::Request => direction == Direction::ClientToServer,
             MessagePurpose::Response => direction == Direction::ServerToClient,
+            MessagePurpose::Live => true,
         };
 
         if !valid_direction {
@@ -102,6 +109,7 @@ impl EnvelopeHeader {
             1 => MessagePurpose::KeyConfirmation,
             2 => MessagePurpose::Request,
             3 => MessagePurpose::Response,
+            4 => MessagePurpose::Live,
             _ => return Err(invalid("unknown envelope purpose")),
         };
 

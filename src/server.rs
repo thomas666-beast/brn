@@ -49,13 +49,20 @@ pub(crate) fn accept_tls(
 ///
 /// The configuration must advertise only the selected version.
 /// The caller must run the matching BRN negotiation afterward.
-pub(crate) fn accept_tls_for_version(
+pub(crate) fn accept_tls_for_versions(
     socket: TcpStream,
     config: Arc<ServerConfig>,
     timeouts: ServerTimeouts,
-    version: BrnVersion,
-) -> io::Result<Session<ServerTlsStream>> {
-    if config.alpn_protocols.len() != 1 || config.alpn_protocols[0].as_slice() != version.alpn() {
+    allowed: &[BrnVersion],
+) -> io::Result<(Session<ServerTlsStream>, BrnVersion)> {
+    let configured_matches = config.alpn_protocols.len() == allowed.len()
+        && config
+            .alpn_protocols
+            .iter()
+            .zip(allowed)
+            .all(|(configured, version)| configured.as_slice() == version.alpn());
+
+    if !configured_matches {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "server TLS ALPN configuration does not match the selected BRN version",
@@ -88,14 +95,21 @@ pub(crate) fn accept_tls_for_version(
         ));
     }
 
-    if connection.alpn_protocol() != Some(version.alpn()) {
-        let message = match version {
-            BrnVersion::V1 => "TLS peer did not negotiate brn/1",
-            BrnVersion::V2 => "TLS peer did not negotiate brn/2",
+    let negotiated = allowed
+        .iter()
+        .copied()
+        .find(|version| connection.alpn_protocol() == Some(version.alpn()));
+
+    let Some(version) = negotiated else {
+        let message = match allowed {
+            [BrnVersion::V1] => "TLS peer did not negotiate brn/1",
+            [BrnVersion::V2] => "TLS peer did not negotiate brn/2",
+            [BrnVersion::V3] => "TLS peer did not negotiate brn/3",
+            _ => "TLS peer did not negotiate a supported BRN version",
         };
 
         return Err(io::Error::new(io::ErrorKind::InvalidData, message));
-    }
+    };
 
     transport.clear_deadline();
 
@@ -106,7 +120,16 @@ pub(crate) fn accept_tls_for_version(
         .advance(ConnectionEvent::TlsEstablished)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
-    Ok(session)
+    Ok((session, version))
+}
+
+pub(crate) fn accept_tls_for_version(
+    socket: TcpStream,
+    config: Arc<ServerConfig>,
+    timeouts: ServerTimeouts,
+    version: BrnVersion,
+) -> io::Result<Session<ServerTlsStream>> {
+    accept_tls_for_versions(socket, config, timeouts, &[version]).map(|(session, _)| session)
 }
 #[cfg(test)]
 mod tests {

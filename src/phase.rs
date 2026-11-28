@@ -4,6 +4,7 @@ use std::time::Duration;
 use rustls::{ClientConnection, ServerConnection, StreamOwned};
 
 use crate::negotiation::v2::Profiles;
+use crate::negotiation::v3::Modes;
 use crate::session::Session;
 use crate::transport::DeadlineTcpStream;
 
@@ -56,6 +57,28 @@ impl<S: Read + Write + PhaseDeadline> Session<S> {
         budget: Duration,
     ) -> io::Result<()> {
         self.run_phase(budget, |session| session.negotiate_v2_as_server(allowed))
+    }
+
+    pub(crate) fn negotiate_v3_client_with_deadline(
+        &mut self,
+        profiles: Profiles,
+        modes: Modes,
+        budget: Duration,
+    ) -> io::Result<()> {
+        self.run_phase(budget, |session| {
+            session.negotiate_v3_as_client(profiles, modes)
+        })
+    }
+
+    pub(crate) fn negotiate_v3_server_with_deadline(
+        &mut self,
+        allowed_profiles: Profiles,
+        allowed_modes: Modes,
+        budget: Duration,
+    ) -> io::Result<()> {
+        self.run_phase(budget, |session| {
+            session.negotiate_v3_as_server(allowed_profiles, allowed_modes)
+        })
     }
 }
 

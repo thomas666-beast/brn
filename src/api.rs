@@ -10,10 +10,15 @@ use crate::client::{ClientTimeouts, ClientTlsStream, connect_tls, connect_tls_fo
 use crate::envelope::MessagePurpose;
 use crate::epoch::KeyEpoch;
 use crate::frame::FrameKind;
+use crate::live::{LiveSession, start as start_live};
+use crate::live_config::LiveConfig;
 use crate::negotiation::v2::Profiles;
+use crate::negotiation::v3::{Mode, Modes};
 use crate::net::{AcceptedConnection, ConnectionInfo};
 use crate::secure_io::run_encrypted_phase;
-use crate::server::{ServerTimeouts, ServerTlsStream, accept_tls, accept_tls_for_version};
+use crate::server::{
+    ServerTimeouts, ServerTlsStream, accept_tls, accept_tls_for_version, accept_tls_for_versions,
+};
 use crate::session::Session;
 use crate::state::ConnectionState;
 use crate::tls::{BrnVersion, build_server_config};
@@ -58,6 +63,82 @@ impl PaddingPolicy {
             Self::Required => Profiles::PADDED_ONLY,
         }
     }
+}
+
+/// The application-message mode a client requests on a brn/3 connection.
+///
+/// Existing constructors never negotiate a mode and keep the sequential
+/// request/response behavior unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    /// Sequential request/response, exactly as in BRN v1 and v2.
+    RequestResponse,
+
+    /// Full-duplex live session. See [`LiveSession`].
+    Live,
+}
+
+impl SessionMode {
+    fn modes(self) -> Modes {
+        match self {
+            Self::RequestResponse => Modes::REQUEST_RESPONSE_ONLY,
+            Self::Live => Modes::LIVE_ONLY,
+        }
+    }
+}
+
+/// Which session modes a brn/3 server permits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModePolicy {
+    /// Permit only sequential request/response.
+    RequestResponseOnly,
+
+    /// Permit only live sessions.
+    LiveOnly,
+
+    /// Permit either mode, as requested by the client.
+    Either,
+}
+
+impl ModePolicy {
+    fn modes(self) -> Modes {
+        match self {
+            Self::RequestResponseOnly => Modes::REQUEST_RESPONSE_ONLY,
+            Self::LiveOnly => Modes::LIVE_ONLY,
+            Self::Either => Modes::BOTH,
+        }
+    }
+}
+
+/// A live-only operation on a connection that did not negotiate live
+/// mode, or the reverse, is refused and closes the connection.
+fn require_live_mode<S>(session: &Session<S>) -> io::Result<()> {
+    if session.session_mode() != Some(Mode::Live) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "this connection did not negotiate live mode",
+        ));
+    }
+
+    Ok(())
+}
+
+fn session_mode_of<S>(session: &Session<S>) -> SessionMode {
+    match session.session_mode() {
+        Some(Mode::Live) => SessionMode::Live,
+        _ => SessionMode::RequestResponse,
+    }
+}
+
+fn reject_live_mode<S>(session: &Session<S>) -> io::Result<()> {
+    if session.session_mode() == Some(Mode::Live) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "this connection negotiated live mode; use establish_live",
+        ));
+    }
+
+    Ok(())
 }
 
 impl ConnectionTimeouts {
@@ -143,6 +224,40 @@ impl PendingClient {
         Ok(Self { session })
     }
 
+    /// Connects using BRN v3, explicitly negotiating padding and mode.
+    ///
+    /// Advertises only the brn/3 TLS ALPN identifier. The server must
+    /// permit the requested mode; there is no fallback to another mode
+    /// or protocol version, and a mismatch fails the connection.
+    pub fn connect_with_mode(
+        address: SocketAddr,
+        expected_server_name: &str,
+        trusted_ca_certificates: &[&[u8]],
+        connect_timeout: Duration,
+        timeouts: ConnectionTimeouts,
+        padding: PaddingPolicy,
+        mode: SessionMode,
+    ) -> io::Result<Self> {
+        let client_timeouts =
+            ClientTimeouts::new(connect_timeout, timeouts.handshake, timeouts.io)?;
+
+        let mut session = connect_tls_for_version(
+            address,
+            expected_server_name,
+            trusted_ca_certificates,
+            client_timeouts,
+            BrnVersion::V3,
+        )?;
+
+        session.negotiate_v3_client_with_deadline(
+            padding.profiles(),
+            mode.modes(),
+            timeouts.negotiation,
+        )?;
+
+        Ok(Self { session })
+    }
+
     /// Sends credentials through the established TLS connection.
     ///
     /// Credentials must contain 1..=4096 bytes.
@@ -174,6 +289,8 @@ pub struct Server {
     config: Arc<rustls::ServerConfig>,
     timeouts: ConnectionTimeouts,
     padding_policy: Option<PaddingPolicy>,
+    session_modes: Option<(PaddingPolicy, ModePolicy)>,
+    legacy_v1: bool,
 }
 
 impl Server {
@@ -193,6 +310,8 @@ impl Server {
             config: Arc::new(config),
             timeouts,
             padding_policy: None,
+            session_modes: None,
+            legacy_v1: false,
         })
     }
 
@@ -209,15 +328,41 @@ impl Server {
 
         let server_timeouts = ServerTimeouts::new(self.timeouts.handshake, self.timeouts.io)?;
 
-        let session = match self.padding_policy {
-            None => {
+        let session = match (self.session_modes, self.padding_policy) {
+            (Some((padding, modes)), _) => {
+                let allowed: &[BrnVersion] = if self.legacy_v1 {
+                    &[BrnVersion::V3, BrnVersion::V1]
+                } else {
+                    &[BrnVersion::V3]
+                };
+
+                let (mut session, version) = accept_tls_for_versions(
+                    socket,
+                    Arc::clone(&self.config),
+                    server_timeouts,
+                    allowed,
+                )?;
+
+                if version == BrnVersion::V1 {
+                    session.negotiate_server_with_deadline(self.timeouts.negotiation)?;
+                } else {
+                    session.negotiate_v3_server_with_deadline(
+                        padding.profiles(),
+                        modes.modes(),
+                        self.timeouts.negotiation,
+                    )?;
+                }
+
+                session
+            }
+            (None, None) => {
                 let mut session = accept_tls(socket, Arc::clone(&self.config), server_timeouts)?;
 
                 session.negotiate_server_with_deadline(self.timeouts.negotiation)?;
 
                 session
             }
-            Some(policy) => {
+            (None, Some(policy)) => {
                 let mut session = accept_tls_for_version(
                     socket,
                     Arc::clone(&self.config),
@@ -254,10 +399,56 @@ impl Server {
     /// Use a separate server configuration/listener if both protocol
     /// versions must be offered.
     pub fn with_padding(mut self, policy: PaddingPolicy) -> Self {
-        Arc::make_mut(&mut self.config).alpn_protocols = vec![BrnVersion::V2.alpn().to_vec()];
-
         self.padding_policy = Some(policy);
+        self.session_modes = None;
+        self.refresh_alpn();
         self
+    }
+
+    /// Enables the BRN v3 handshake with explicit session-mode policy.
+    ///
+    /// Advertises only the brn/3 TLS ALPN identifier, so this server no
+    /// longer accepts v1 or v2 connections. Use a separate server
+    /// configuration/listener if several versions must be offered.
+    ///
+    /// The server never grants a mode the client did not request.
+    pub fn with_session_modes(mut self, padding: PaddingPolicy, modes: ModePolicy) -> Self {
+        self.padding_policy = None;
+        self.session_modes = Some((padding, modes));
+        self.refresh_alpn();
+        self
+    }
+
+    /// Also accepts plain BRN v1 clients on the same listener.
+    ///
+    /// Only meaningful after [`Server::with_session_modes`]: the server
+    /// then advertises `brn/3` first and `brn/1` second, and each client
+    /// is served by whichever protocol it offers. A v1 client behaves
+    /// exactly as before (sequential request/response). Without
+    /// `with_session_modes` this has no effect.
+    pub fn with_v1_compatibility(mut self) -> Self {
+        self.legacy_v1 = true;
+        self.refresh_alpn();
+        self
+    }
+
+    /// Recomputes the advertised ALPN list from the configured policy.
+    fn refresh_alpn(&mut self) {
+        let mut protocols = Vec::new();
+
+        if self.session_modes.is_some() {
+            protocols.push(BrnVersion::V3.alpn().to_vec());
+
+            if self.legacy_v1 {
+                protocols.push(BrnVersion::V1.alpn().to_vec());
+            }
+        } else if self.padding_policy.is_some() {
+            protocols.push(BrnVersion::V2.alpn().to_vec());
+        } else {
+            protocols.push(BrnVersion::V1.alpn().to_vec());
+        }
+
+        Arc::make_mut(&mut self.config).alpn_protocols = protocols;
     }
 }
 
@@ -309,6 +500,8 @@ impl AuthenticatedClient {
     ///
     /// On failure, this connection is consumed and closed.
     pub fn establish_keys(mut self, budget: Duration) -> io::Result<ReadyClient> {
+        reject_live_mode(&self.session)?;
+
         let epoch = self.session.establish_client_keys(budget)?;
 
         Ok(ReadyClient {
@@ -347,6 +540,8 @@ impl AuthenticatedServer {
     ///
     /// On failure, this connection is consumed and closed.
     pub fn establish_keys(mut self, budget: Duration) -> io::Result<ReadyServer> {
+        reject_live_mode(&self.session)?;
+
         let rng = APPLICATION_KEY_RNG.get_or_init(SystemRandom::new);
 
         let epoch = self.session.establish_server_keys(rng, budget)?;
@@ -363,6 +558,76 @@ impl AuthenticatedServer {
     /// Releases the connection without a graceful TLS shutdown.
     pub fn close(mut self) {
         self.session.close();
+    }
+}
+
+impl AuthenticatedClient {
+    /// The session mode this connection negotiated.
+    ///
+    /// v1 and v2 connections are always `RequestResponse`.
+    pub fn session_mode(&self) -> SessionMode {
+        session_mode_of(&self.session)
+    }
+
+    /// Receives temporary keys and starts a full-duplex live session.
+    ///
+    /// Requires a connection that negotiated live mode with
+    /// [`PendingClient::connect_with_mode`]. The configuration is
+    /// validated before any key material is exchanged.
+    ///
+    /// On failure, this connection is consumed and closed.
+    pub fn establish_live(
+        mut self,
+        budget: Duration,
+        config: LiveConfig,
+    ) -> io::Result<LiveSession> {
+        config.validate()?;
+        require_live_mode(&self.session)?;
+
+        let epoch = self.session.establish_client_keys(budget)?;
+        let stream = self.session.into_ready_stream()?;
+
+        start_live(stream, epoch, config, None, None)
+    }
+}
+
+impl AuthenticatedServer {
+    /// The session mode this connection negotiated.
+    ///
+    /// Check this before choosing between `establish_keys` (request/
+    /// response) and `establish_live`. v1 and v2 connections are always
+    /// `RequestResponse`.
+    pub fn session_mode(&self) -> SessionMode {
+        session_mode_of(&self.session)
+    }
+
+    /// Generates temporary keys and starts a full-duplex live session.
+    ///
+    /// Requires a connection that negotiated live mode, which only a
+    /// server built with [`Server::with_session_modes`] can grant. The
+    /// configuration is validated before any key material is exchanged.
+    ///
+    /// On failure, this connection is consumed and closed.
+    pub fn establish_live(
+        mut self,
+        budget: Duration,
+        config: LiveConfig,
+    ) -> io::Result<LiveSession> {
+        config.validate()?;
+        require_live_mode(&self.session)?;
+
+        let rng = APPLICATION_KEY_RNG.get_or_init(SystemRandom::new);
+
+        let epoch = self.session.establish_server_keys(rng, budget)?;
+        let stream = self.session.into_ready_stream()?;
+
+        start_live(
+            stream,
+            epoch,
+            config,
+            Some(self.identity),
+            Some(self.connection_info),
+        )
     }
 }
 

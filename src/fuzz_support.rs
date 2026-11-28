@@ -61,6 +61,121 @@ pub fn envelope_header(data: &[u8]) {
     }
 }
 
+pub fn padding(data: &[u8]) {
+    use crate::padding::PaddingMode;
+    use crate::seal::MAX_PLAINTEXT_LEN;
+    use zeroize::Zeroizing;
+
+    // Include oversized plaintexts without making allocations unbounded.
+    if data.len() > MAX_PLAINTEXT_LEN + 256 {
+        return;
+    }
+
+    for mode in [
+        PaddingMode::Disabled,
+        PaddingMode::Block { block_size: 256 },
+    ] {
+        let maximum = mode.max_payload_len().unwrap();
+
+        // Treat arbitrary input as a candidate encoded envelope.
+        if let Ok(decoded) = mode.decode(Zeroizing::new(data.to_vec())) {
+            assert!(decoded.len() <= maximum);
+
+            // Accepted envelopes must have the canonical representation.
+            let encoded = mode.encode(decoded.as_slice()).unwrap();
+            assert_eq!(encoded.as_slice(), data);
+        }
+
+        // Independently treat the same input as an original payload.
+        match mode.encode(data) {
+            Ok(encoded) => {
+                assert!(data.len() <= maximum);
+                assert_eq!(encoded.len(), mode.encoded_len(data.len()).unwrap());
+                assert!(encoded.len() <= MAX_PLAINTEXT_LEN);
+
+                if let PaddingMode::Block { block_size } = mode {
+                    assert_eq!(encoded.len() % block_size, 0);
+                }
+
+                let decoded = mode.decode(encoded).unwrap();
+                assert_eq!(decoded.as_slice(), data);
+            }
+            Err(error) => {
+                assert!(data.len() > maximum);
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            }
+        }
+    }
+}
+
+pub fn v2_hello(data: &[u8]) {
+    use crate::negotiation::NegotiationMessage;
+    use crate::negotiation::v2::{Hello, Profile, Profiles};
+
+    let offers = [
+        Profiles::UNPADDED_ONLY,
+        Profiles::PADDED_ONLY,
+        Profiles::BOTH,
+    ];
+
+    if let Ok(hello) = Hello::decode(data) {
+        assert_eq!(data.len(), 5);
+        assert_eq!(hello.encode().as_slice(), data);
+        assert!(NegotiationMessage::decode(data).is_err());
+
+        match hello {
+            Hello::Client { supported } => {
+                assert!(
+                    supported.contains(Profile::Unpadded) || supported.contains(Profile::Block256)
+                );
+
+                for server in offers {
+                    match server.select(supported) {
+                        Ok(selected) => {
+                            assert!(server.contains(selected));
+                            assert!(supported.contains(selected));
+                            assert_eq!(supported.accept(selected).unwrap(), selected);
+
+                            if server.contains(Profile::Block256)
+                                && supported.contains(Profile::Block256)
+                            {
+                                assert_eq!(selected, Profile::Block256);
+                            }
+                        }
+                        Err(_) => {
+                            assert!(
+                                !(server.contains(Profile::Unpadded)
+                                    && supported.contains(Profile::Unpadded))
+                            );
+                            assert!(
+                                !(server.contains(Profile::Block256)
+                                    && supported.contains(Profile::Block256))
+                            );
+                        }
+                    }
+                }
+            }
+            Hello::Server { selected } => {
+                for offer in offers {
+                    match offer.accept(selected) {
+                        Ok(accepted) => {
+                            assert_eq!(accepted, selected);
+                            assert!(offer.contains(selected));
+                        }
+                        Err(_) => assert!(!offer.contains(selected)),
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(message) = NegotiationMessage::decode(data) {
+        assert_eq!(data.len(), 3);
+        assert_eq!(message.encode().as_slice(), data);
+        assert!(Hello::decode(data).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +220,68 @@ mod tests {
                 key_offer(&data);
                 envelope_header(&data);
             }
+        }
+    }
+
+    #[test]
+    fn padding_harness_exercises_boundaries() {
+        for length in [
+            0, 1, 3, 4, 251, 252, 253, 255, 256, 257, 61_436, 61_437, 61_440, 61_441,
+        ] {
+            for fill in [0, 0xa5, 0xff] {
+                padding(&vec![fill; length]);
+            }
+        }
+
+        let mode = crate::padding::PaddingMode::Block { block_size: 256 };
+
+        for length in [0, 1, 252, 253, 61_436] {
+            let encoded = mode.encode(&vec![0xa5; length]).unwrap();
+            padding(encoded.as_slice());
+        }
+    }
+
+    #[test]
+    fn v2_hello_harness_exercises_valid_and_malformed_inputs() {
+        use crate::negotiation::NegotiationMessage;
+        use crate::negotiation::v2::{Hello, Profile, Profiles};
+
+        for hello in [
+            Hello::Client {
+                supported: Profiles::UNPADDED_ONLY,
+            },
+            Hello::Client {
+                supported: Profiles::PADDED_ONLY,
+            },
+            Hello::Client {
+                supported: Profiles::BOTH,
+            },
+            Hello::Server {
+                selected: Profile::Unpadded,
+            },
+            Hello::Server {
+                selected: Profile::Block256,
+            },
+        ] {
+            v2_hello(&hello.encode());
+        }
+
+        v2_hello(&NegotiationMessage::ClientHello.encode());
+        v2_hello(&NegotiationMessage::ServerHello.encode());
+
+        for tag in 0..=3_u8 {
+            for version in [0_u16, 1, 2, 3] {
+                for bits in 0..=4_u16 {
+                    let v = version.to_be_bytes();
+                    let b = bits.to_be_bytes();
+                    v2_hello(&[tag, v[0], v[1], b[0], b[1]]);
+                }
+            }
+        }
+
+        for length in 0..=8 {
+            v2_hello(&vec![0; length]);
+            v2_hello(&vec![0xff; length]);
         }
     }
 }

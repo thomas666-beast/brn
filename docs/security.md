@@ -88,7 +88,8 @@ Before accepting untrusted traffic, define and enforce:
 
 - Maximum frame size.
 - Maximum plaintext body size.
-- Maximum simultaneous connections.
+- Maximum simultaneous connections (`ConnectionLimiter` enforces this
+  before any TLS work is spent on a socket).
 - Maximum in-flight requests per connection.
 - Maximum queued outbound bytes per connection.
 - TLS handshake deadline.
@@ -97,6 +98,34 @@ Before accepting untrusted traffic, define and enforce:
 - Idle connection deadline.
 
 Peer-supplied lengths must be validated before allocating body buffers.
+
+## Live sessions
+
+Live mode (`brn/3`, opt-in) adds independent bidirectional messaging after
+authentication and key establishment. Request/response behavior is unchanged.
+
+- Mode negotiation is explicit and authenticated by TLS. The server never
+  grants an unrequested mode; mismatches fail closed with no downgrade.
+- A connection that negotiated live mode refuses request/response key
+  establishment, and the reverse.
+- Each direction has a uniquely owned key and sequence counter. Message
+  types (data, ping, pong, close) are inside the AEAD plaintext.
+- All queues, message sizes, and timers are bounded and validated before
+  key exchange. Slow consumers and slow producers are bounded by
+  backpressure, then by explicit stall limits.
+- A session ends once, for both directions, on any protocol or
+  cryptographic failure; undelivered inbound data from a failed session is
+  discarded.
+- An authenticated close distinguishes an orderly end from truncation.
+- The key lifetime and usage limits are enforced with budget reserved for
+  the close message. There is no in-place rekey.
+- Peer-driven work is bounded: pings are rate-limited and answered at most
+  one at a time.
+
+Application responsibilities: authorize every message (authentication
+proves who connected, not what they may send), bound the number of
+live connections (see `ConnectionLimiter`), and choose `LiveConfig` limits
+suited to the deployment.
 
 ## Failure behavior
 

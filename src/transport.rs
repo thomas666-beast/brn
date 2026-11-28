@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 pub(crate) struct DeadlineTcpStream {
     socket: TcpStream,
     io_timeout: Duration,
+    /// Live sessions poll reads briefly and tolerate slower writes.
+    /// `None` means use `io_timeout`.
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
     deadline: Option<Instant>,
 }
 
@@ -29,6 +33,8 @@ impl DeadlineTcpStream {
         Ok(Self {
             socket,
             io_timeout,
+            read_timeout: None,
+            write_timeout: None,
             deadline: None,
         })
     }
@@ -63,14 +69,55 @@ impl DeadlineTcpStream {
         self.deadline = None;
     }
 
+    /// Overrides the per-operation read and write timeouts.
+    ///
+    /// Used by full-duplex live sessions: reads poll for a short time so
+    /// one thread can interleave reading, writing, and timers, while a
+    /// write may block for the longer stall limit.
+    pub(crate) fn set_operation_timeouts(
+        &mut self,
+        read: Duration,
+        write: Duration,
+    ) -> io::Result<()> {
+        if read.is_zero() || write.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "operation timeouts must be greater than zero",
+            ));
+        }
+
+        self.read_timeout = Some(read);
+        self.write_timeout = Some(write);
+
+        Ok(())
+    }
+
+    /// Best-effort shutdown of both TCP directions.
+    pub(crate) fn shutdown(&self) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+    }
+
+    #[cfg(test)]
     fn next_timeout(&self) -> io::Result<Duration> {
         operation_timeout(self.io_timeout, self.deadline, Instant::now())
+    }
+
+    fn next_read_timeout(&self) -> io::Result<Duration> {
+        let configured = self.read_timeout.unwrap_or(self.io_timeout);
+
+        operation_timeout(configured, self.deadline, Instant::now())
+    }
+
+    fn next_write_timeout(&self) -> io::Result<Duration> {
+        let configured = self.write_timeout.unwrap_or(self.io_timeout);
+
+        operation_timeout(configured, self.deadline, Instant::now())
     }
 }
 
 impl Read for DeadlineTcpStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let timeout = self.next_timeout()?;
+        let timeout = self.next_read_timeout()?;
         self.socket.set_read_timeout(Some(timeout))?;
         self.socket.read(buffer)
     }
@@ -78,13 +125,13 @@ impl Read for DeadlineTcpStream {
 
 impl Write for DeadlineTcpStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let timeout = self.next_timeout()?;
+        let timeout = self.next_write_timeout()?;
         self.socket.set_write_timeout(Some(timeout))?;
         self.socket.write(buffer)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let timeout = self.next_timeout()?;
+        let timeout = self.next_write_timeout()?;
         self.socket.set_write_timeout(Some(timeout))?;
         self.socket.flush()
     }

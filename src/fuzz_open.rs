@@ -1,10 +1,11 @@
 //! Authenticated-envelope fuzz harnesses, absent from ordinary builds.
-
 use crate::envelope::{
     AUTH_TAG_LEN, Direction, ENVELOPE_HEADER_LEN, EnvelopeHeader, MessagePurpose,
 };
 use crate::open::MessageOpener;
+use crate::padding::PaddingMode;
 use crate::seal::{MAX_PLAINTEXT_LEN, MessageSealer};
+use std::io;
 
 // Fixed keys, recreated owners, and repeated nonces are fuzz fixtures only.
 // Never copy this construction pattern into production key management.
@@ -12,11 +13,11 @@ const KEY: [u8; 32] = [0x42; 32];
 const WRONG_KEY: [u8; 32] = [0x99; 32];
 
 fn sender() -> MessageSealer {
-    MessageSealer::new(&KEY, Direction::ClientToServer).unwrap()
+    MessageSealer::new_with_padding(&KEY, Direction::ClientToServer, PaddingMode::Disabled).unwrap()
 }
 
 fn receiver() -> MessageOpener {
-    MessageOpener::new(&KEY, Direction::ClientToServer).unwrap()
+    MessageOpener::new_with_padding(&KEY, Direction::ClientToServer, PaddingMode::Disabled).unwrap()
 }
 
 fn assert_disabled(receiver: &mut MessageOpener, valid_zero: &[u8]) {
@@ -72,7 +73,12 @@ pub fn open_mutated(data: &[u8]) {
     assert_eq!(opened.body(), payload);
 
     let mut receiver = if mode == 5 {
-        MessageOpener::new(&WRONG_KEY, Direction::ClientToServer).unwrap()
+        MessageOpener::new_with_padding(
+            &WRONG_KEY,
+            Direction::ClientToServer,
+            PaddingMode::Disabled,
+        )
+        .unwrap()
     } else {
         receiver()
     };
@@ -113,6 +119,92 @@ pub fn open_mutated(data: &[u8]) {
     assert_disabled(&mut receiver, valid.body());
 }
 
+fn sealer_with(mode: PaddingMode) -> MessageSealer {
+    MessageSealer::new_with_padding(&KEY, Direction::ClientToServer, mode).unwrap()
+}
+
+fn opener_with(mode: PaddingMode) -> MessageOpener {
+    MessageOpener::new_with_padding(&KEY, Direction::ClientToServer, mode).unwrap()
+}
+
+pub fn open_padded(data: &[u8]) {
+    let payload = &data[..data.len().min(MAX_PLAINTEXT_LEN)];
+    let block = PaddingMode::Block { block_size: 256 };
+    let maximum = block.max_payload_len().unwrap();
+
+    // Padded round trip, size accounting and replay.
+    let mut sealer = sealer_with(block);
+    match sealer.seal(MessagePurpose::Request, payload) {
+        Ok(sealed) => {
+            assert!(payload.len() <= maximum);
+
+            let encoded_len = block.encoded_len(payload.len()).unwrap();
+            assert_eq!(encoded_len % 256, 0);
+            assert_eq!(
+                sealed.body().len(),
+                ENVELOPE_HEADER_LEN + encoded_len + AUTH_TAG_LEN
+            );
+
+            let mut opener = opener_with(block);
+            let opened = opener.open(sealed.body(), MessagePurpose::Request).unwrap();
+            assert_eq!(opened.body(), payload);
+            assert!(opener.open(sealed.body(), MessagePurpose::Request).is_err());
+
+            // An unpadded opener authenticates the same body but must
+            // return the padded plaintext, never the original payload.
+            let mut raw_opener = opener_with(PaddingMode::Disabled);
+            let raw = raw_opener
+                .open(sealed.body(), MessagePurpose::Request)
+                .unwrap();
+            assert_eq!(raw.body().len(), encoded_len);
+            assert_ne!(raw.body(), payload);
+        }
+        Err(error) => {
+            assert!(payload.len() > maximum);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+            // Current behaviour: oversize fails before a sequence is reserved.
+            assert!(
+                sealer
+                    .seal(MessagePurpose::Request, b"still usable")
+                    .is_ok()
+            );
+        }
+    }
+
+    // Authentic but non-canonical padding from an unpadded sender.
+    let mut plain_sealer = sealer_with(PaddingMode::Disabled);
+    let sealed = plain_sealer.seal(MessagePurpose::Request, payload).unwrap();
+    let mut padded_opener = opener_with(block);
+
+    match padded_opener.open(sealed.body(), MessagePurpose::Request) {
+        Ok(opened) => {
+            assert_eq!(block.encode(opened.body()).unwrap().as_slice(), payload);
+            assert!(
+                padded_opener
+                    .open(sealed.body(), MessagePurpose::Request)
+                    .is_err()
+            );
+        }
+        Err(_) => assert_disabled(&mut padded_opener, sealed.body()),
+    }
+
+    // Key confirmation keeps its unpadded representation.
+    let mut confirm_sealer = sealer_with(block);
+    let confirm = confirm_sealer
+        .seal(MessagePurpose::KeyConfirmation, payload)
+        .unwrap();
+    assert_eq!(
+        confirm.body().len(),
+        ENVELOPE_HEADER_LEN + payload.len() + AUTH_TAG_LEN
+    );
+    let mut confirm_opener = opener_with(block);
+    let opened = confirm_opener
+        .open(confirm.body(), MessagePurpose::KeyConfirmation)
+        .unwrap();
+    assert_eq!(opened.body(), payload);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +232,23 @@ mod tests {
                 input.extend(vec![0xa5; length]);
                 open_mutated(&input);
             }
+        }
+    }
+
+    #[test]
+    fn padded_harness_exercises_boundaries() {
+        for length in [
+            0, 1, 3, 4, 251, 252, 253, 255, 256, 257, 61_436, 61_437, 61_440,
+        ] {
+            for fill in [0, 0xa5, 0xff] {
+                open_padded(&vec![fill; length]);
+            }
+        }
+
+        let block = PaddingMode::Block { block_size: 256 };
+        for length in [0, 1, 252, 253, 61_436] {
+            let encoded = block.encode(&vec![0xa5; length]).unwrap();
+            open_padded(encoded.as_slice());
         }
     }
 }

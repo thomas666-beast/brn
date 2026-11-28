@@ -6,6 +6,7 @@ use crate::wire::{Frame, read_frame_checked, write_frame};
 use std::time::{Duration, Instant};
 
 use crate::negotiation::v2::Profile;
+use crate::negotiation::v3::Mode;
 use crate::phase::PhaseDeadline;
 
 /// Owns the stream and enforces connection lifecycle ordering.
@@ -17,6 +18,7 @@ pub(crate) struct Session<S> {
     stream: Option<S>,
     lifecycle: ConnectionLifecycle,
     padding_profile: Option<Profile>,
+    session_mode: Option<Mode>,
 }
 
 impl<S> Session<S> {
@@ -25,6 +27,7 @@ impl<S> Session<S> {
             stream: Some(stream),
             lifecycle: ConnectionLifecycle::new(),
             padding_profile: None,
+            session_mode: None,
         }
     }
 
@@ -39,6 +42,7 @@ impl<S> Session<S> {
         if self.lifecycle.state() == ConnectionState::Closed {
             self.stream = None;
             self.padding_profile = None;
+            self.session_mode = None;
         }
 
         result
@@ -72,6 +76,51 @@ impl<S> Session<S> {
 
         self.padding_profile = Some(profile);
         Ok(())
+    }
+
+    /// None means no v3 session mode was negotiated, which is the
+    /// sequential request/response behavior of v1 and v2.
+    pub(crate) fn session_mode(&self) -> Option<Mode> {
+        self.session_mode
+    }
+
+    /// Internal negotiation hook, called before VersionAccepted.
+    pub(crate) fn install_session_mode(&mut self, mode: Mode) -> io::Result<()> {
+        if self.state() != ConnectionState::Negotiating {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session mode requires the Negotiating state",
+            ));
+        }
+
+        if self.session_mode.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session mode is already installed",
+            ));
+        }
+
+        self.session_mode = Some(mode);
+        Ok(())
+    }
+
+    /// Hands the stream to a live-session owner.
+    ///
+    /// Only a Ready session may release its stream. This session is
+    /// closed afterwards, so nothing else can use the stream.
+    pub(crate) fn into_ready_stream(&mut self) -> io::Result<S> {
+        if self.state() != ConnectionState::Ready {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "only a ready session can release its stream",
+            ));
+        }
+
+        let stream = self.stream.take().ok_or_else(closed_error)?;
+
+        self.close();
+
+        Ok(stream)
     }
 }
 

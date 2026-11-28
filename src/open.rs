@@ -131,7 +131,9 @@ impl MessageOpener {
 
         let plaintext = match header.purpose() {
             MessagePurpose::KeyConfirmation => plaintext,
-            MessagePurpose::Request | MessagePurpose::Response => self.padding.decode(plaintext)?,
+            MessagePurpose::Request | MessagePurpose::Response | MessagePurpose::Live => {
+                self.padding.decode(plaintext)?
+            }
         };
 
         // Commit only after authentication and inner-format validation.

@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use crate::frame::FrameKind;
 use crate::negotiation::NegotiationMessage;
 use crate::negotiation::v2::{Hello, Profiles};
+use crate::negotiation::v3::{Hello as HelloV3, Modes};
 use crate::session::Session;
 use crate::state::{ConnectionEvent, ConnectionState};
 
@@ -186,6 +187,128 @@ impl<S: Read + Write> Session<S> {
         }
 
         Hello::decode(frame.body())
+    }
+}
+
+impl<S: Read + Write> Session<S> {
+    /// Negotiates padding and session mode for a brn/3 connection.
+    ///
+    /// The client states exactly which modes it will accept. The server
+    /// never selects a mode the client did not offer, and no fallback to
+    /// another version or mode is attempted on failure.
+    pub(crate) fn negotiate_v3_as_client(
+        &mut self,
+        profiles: Profiles,
+        modes: Modes,
+    ) -> io::Result<()> {
+        let result = (|| {
+            self.require_v3_negotiating()?;
+
+            self.send(
+                FrameKind::Control,
+                &HelloV3::Client { profiles, modes }.encode(),
+            )?;
+
+            let (profile, mode) = match self.receive_v3_hello()? {
+                HelloV3::Server { profile, mode } => {
+                    (profiles.accept(profile)?, modes.accept(mode)?)
+                }
+                HelloV3::Client { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected v3 server hello",
+                    ));
+                }
+            };
+
+            self.install_padding_profile(profile)?;
+            self.install_session_mode(mode)?;
+
+            self.advance(ConnectionEvent::VersionAccepted)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })();
+
+        if result.is_err() {
+            self.close();
+        }
+
+        result
+    }
+
+    pub(crate) fn negotiate_v3_as_server(
+        &mut self,
+        allowed_profiles: Profiles,
+        allowed_modes: Modes,
+    ) -> io::Result<()> {
+        let result = (|| {
+            self.require_v3_negotiating()?;
+
+            let (offered_profiles, offered_modes) = match self.receive_v3_hello()? {
+                HelloV3::Client { profiles, modes } => (profiles, modes),
+                HelloV3::Server { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected v3 client hello",
+                    ));
+                }
+            };
+
+            let profile = allowed_profiles.select(offered_profiles)?;
+            let mode = allowed_modes.select(offered_modes)?;
+
+            self.send(
+                FrameKind::Control,
+                &HelloV3::Server { profile, mode }.encode(),
+            )?;
+
+            self.install_padding_profile(profile)?;
+            self.install_session_mode(mode)?;
+
+            self.advance(ConnectionEvent::VersionAccepted)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })();
+
+        if result.is_err() {
+            self.close();
+        }
+
+        result
+    }
+
+    fn require_v3_negotiating(&self) -> io::Result<()> {
+        if self.state() != ConnectionState::Negotiating {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "v3 negotiation requires the Negotiating state",
+            ));
+        }
+
+        if self.padding_profile().is_some() || self.session_mode().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "v3 negotiation has already installed settings",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn receive_v3_hello(&mut self) -> io::Result<HelloV3> {
+        let frame = self.receive()?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "peer closed before v3 negotiation completed",
+            )
+        })?;
+
+        if frame.kind() != FrameKind::Control {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected control frame during v3 negotiation",
+            ));
+        }
+
+        HelloV3::decode(frame.body())
     }
 }
 

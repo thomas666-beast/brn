@@ -55,3 +55,52 @@ path = "fuzz_targets/open_mutated.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "padding"
+path = "fuzz_targets/padding.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v2_hello"
+path = "fuzz_targets/v2_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_padded"
+path = "fuzz_targets/open_padded.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "live_message"
+path = "fuzz_targets/live_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "live_assembler"
+path = "fuzz_targets/live_assembler.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "live_open"
+path = "fuzz_targets/live_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "live_liveness"
+path = "fuzz_targets/live_liveness.rs"
+test = false
+doc = false
+bench = false

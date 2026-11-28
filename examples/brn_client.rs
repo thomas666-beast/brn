@@ -90,7 +90,7 @@ fn main() -> io::Result<()> {
 
             let started = Instant::now();
 
-            let response = ready.request(line.as_bytes(), Duration::from_secs(5))?;
+            let response = ready.request(line.as_bytes(), Duration::from_secs(120))?;
 
             let elapsed = started.elapsed();
 

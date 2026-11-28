@@ -4,6 +4,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use brn::{AuthenticationError, Authenticator, ClientIdentity, ConnectionTimeouts, Server};
 use zeroize::Zeroizing;
 
@@ -18,7 +19,7 @@ struct DemoAuthenticator {
 
 impl Authenticator for DemoAuthenticator {
     fn authenticate(&self, credentials: &[u8]) -> Result<ClientIdentity, AuthenticationError> {
-        if credentials != self.token.as_slice() {
+        if verify_slices_are_equal(credentials, self.token.as_slice()).is_err() {
             return Err(AuthenticationError::Rejected);
         }
         ClientIdentity::new("hello-api-demo-client").map_err(|_| AuthenticationError::Unavailable)

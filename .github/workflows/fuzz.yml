@@ -1,6 +1,37 @@
-frame_header
-authentication
-key_offer
-envelope_header
-open_arbitrary
-open_mutated
+name: fuzz
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: frame_header, max_len: 4096 }
+          - { target: authentication, max_len: 4096 }
+          - { target: key_offer, max_len: 4096 }
+          - { target: envelope_header, max_len: 4096 }
+          - { target: open_arbitrary, max_len: 65536 }
+          - { target: open_mutated, max_len: 65536 }
+          - { target: padding, max_len: 61696 }
+          - { target: v2_hello, max_len: 16 }
+          - { target: open_padded, max_len: 61440 }
+          - { target: live_message, max_len: 64 }
+          - { target: live_assembler, max_len: 4096 }
+          - { target: live_open, max_len: 8192 }
+          - { target: live_liveness, max_len: 256 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=60 -max_len=${{ matrix.max_len }}

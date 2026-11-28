@@ -24,7 +24,23 @@
 //! between them is not included in either operation's budget.
 //!
 //! BRN does not provide multiplexed requests or server-initiated
-//! application messages through this API.
+//! application messages through this API. For independent messages in
+//! both directions, see the optional live mode below.
+//!
+//! # Live sessions
+//!
+//! Live mode is an explicit, opt-in session mode. A client requests it
+//! with [`PendingClient::connect_with_mode`], and a server must be built
+//! with [`Server::with_session_modes`] to grant it. After authentication,
+//! `establish_live` on [`AuthenticatedClient`] or [`AuthenticatedServer`]
+//! returns a [`LiveSession`]: both endpoints may then send and receive
+//! independently over the same connection.
+//!
+//! Live mode uses its own protocol identifier (`brn/3`). Connections that
+//! do not use it behave exactly as before. A live session has bounded
+//! queues with backpressure, a heartbeat, an authenticated close message,
+//! and one coordinated terminal failure state; see [`LiveSession`] and
+//! [`LiveConfig`].
 //!
 //! # Application payloads
 //!
@@ -69,6 +85,8 @@
 //! The public connection `close` methods release the connection without
 //! performing a graceful TLS shutdown.
 
+#![forbid(unsafe_code)]
+
 mod api;
 mod auth;
 mod auth_exchange;
@@ -91,6 +109,14 @@ mod handshake;
 mod key_exchange;
 mod key_wire;
 mod keys;
+mod limiter;
+mod live;
+mod live_assembler;
+mod live_config;
+mod live_liveness;
+mod live_pump;
+mod live_shared;
+mod live_wire;
 mod negotiation;
 pub mod net;
 mod open;
@@ -109,8 +135,8 @@ mod turn;
 mod wire;
 
 pub use api::{
-    AuthenticatedClient, AuthenticatedServer, ConnectionTimeouts, PendingClient, PendingServer,
-    ReadyClient, ReadyServer, Server,
+    AuthenticatedClient, AuthenticatedServer, ConnectionTimeouts, ModePolicy, PaddingPolicy,
+    PendingClient, PendingServer, ReadyClient, ReadyServer, Server, SessionMode,
 };
 
 pub use auth::{AuthenticationError, Authenticator, ClientIdentity, InvalidIdentity};
@@ -119,6 +145,11 @@ pub use file_connection::{FileUploadConnection, FileUploadRotation};
 pub use file_source::FileUploadSource;
 pub use file_transfer::{FileCleanupReport, FileTransferLimits, FileTransferService};
 pub use file_upload::{FileUpload, FileUploadStatus, MAX_FILE_CHUNK_LEN};
+pub use limiter::{ConnectionLimiter, ConnectionPermit};
+pub use live::{LiveReceiver, LiveSender, LiveSession};
+pub use live_config::{LiveConfig, MAX_LIVE_MESSAGE_LEN};
+pub use live_shared::LiveRecv;
+pub use live_wire::CloseReason;
 
 /// Maximum plaintext payload size for one application request or response.
 ///
@@ -140,6 +171,9 @@ mod connection_tests;
 #[cfg(test)]
 mod file_transfer_tests;
 
+#[cfg(test)]
+mod live_tests;
+
 // Parser harnesses are available only to tests and fuzzing builds.
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
@@ -148,3 +182,7 @@ pub mod fuzz_support;
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub mod fuzz_open;
+
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzz_live;

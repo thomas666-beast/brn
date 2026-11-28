@@ -108,6 +108,7 @@ pub(crate) fn connect_tls_for_version(
         let message = match version {
             BrnVersion::V1 => "TLS peer did not negotiate brn/1",
             BrnVersion::V2 => "TLS peer did not negotiate brn/2",
+            BrnVersion::V3 => "TLS peer did not negotiate brn/3",
         };
 
         return Err(io::Error::new(io::ErrorKind::InvalidData, message));

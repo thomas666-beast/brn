@@ -6,12 +6,14 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 pub(crate) const ALPN_PROTOCOL: &[u8] = b"brn/1";
 pub(crate) const ALPN_PROTOCOL_V2: &[u8] = b"brn/2";
+pub(crate) const ALPN_PROTOCOL_V3: &[u8] = b"brn/3";
 
 /// Internal selection shared by TLS setup and BRN negotiation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BrnVersion {
     V1,
     V2,
+    V3,
 }
 
 impl BrnVersion {
@@ -19,6 +21,7 @@ impl BrnVersion {
         match self {
             Self::V1 => ALPN_PROTOCOL,
             Self::V2 => ALPN_PROTOCOL_V2,
+            Self::V3 => ALPN_PROTOCOL_V3,
         }
     }
 }

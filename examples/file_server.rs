@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use brn::file_download::{DownloadCatalog, is_download_request};
 use brn::{
     AuthenticationError, Authenticator, ClientIdentity, ConnectionTimeouts, FileTransferLimits,
@@ -29,7 +30,7 @@ struct DemoAuthenticator;
 
 impl Authenticator for DemoAuthenticator {
     fn authenticate(&self, credentials: &[u8]) -> Result<ClientIdentity, AuthenticationError> {
-        if credentials != DEMO_CREDENTIALS {
+        if verify_slices_are_equal(credentials, DEMO_CREDENTIALS).is_err() {
             return Err(AuthenticationError::Rejected);
         }
 

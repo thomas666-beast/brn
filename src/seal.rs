@@ -88,10 +88,12 @@ impl MessageSealer {
         // Request/response bodies use the negotiated padding mode.
         let padded_plaintext = match purpose {
             MessagePurpose::KeyConfirmation => None,
-            MessagePurpose::Request | MessagePurpose::Response => match self.padding {
-                PaddingMode::Disabled => None,
-                _ => Some(self.padding.encode(plaintext)?),
-            },
+            MessagePurpose::Request | MessagePurpose::Response | MessagePurpose::Live => {
+                match self.padding {
+                    PaddingMode::Disabled => None,
+                    _ => Some(self.padding.encode(plaintext)?),
+                }
+            }
         };
 
         let plaintext = match padded_plaintext.as_ref() {
