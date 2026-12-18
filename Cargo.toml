@@ -2,6 +2,8 @@
 name = "brn"
 version = "0.2.0"
 edition = "2024"
+repository = "https://github.com/thomas666-beast/brn"
+readme = "README.md"
 
 [dependencies]
 aws-lc-rs = "1.19.0"
