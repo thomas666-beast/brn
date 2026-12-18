@@ -6,7 +6,7 @@ It combines authenticated TLS 1.3, application-level client authentication, and 
 
 BRN also includes development work on protocol-v2 application-message padding and file-transfer examples.
 
-> Status: version 0.2.0, under development.
+> Status: version 0.2.*, under development.
 >
 > Targeted reviews, regression tests, and initial local fuzz campaigns have been performed. BRN has not undergone an independent security audit.
 >

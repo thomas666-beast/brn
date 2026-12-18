@@ -1,6 +1,6 @@
 [package]
 name = "brn"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Blocking authenticated TLS 1.3 client/server library with short-lived application encryption keys and sequential request/response exchanges"
 license = "MIT"
