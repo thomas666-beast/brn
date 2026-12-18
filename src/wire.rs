@@ -99,8 +99,14 @@ pub(crate) fn write_frame<W: Write>(
     let header = FrameHeader::new(kind, body.len() as u32)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
-    writer.write_all(&header.encode())?;
-    writer.write_all(body)?;
+    // One write per frame: a separate 9-byte header write becomes its own
+    // TLS record and its own syscall. Frame bytes are not secret here
+    // (control frames or already-encrypted envelopes).
+    let mut frame = Vec::with_capacity(HEADER_LEN + body.len());
+    frame.extend_from_slice(&header.encode());
+    frame.extend_from_slice(body);
+
+    writer.write_all(&frame)?;
 
     Ok(())
 }

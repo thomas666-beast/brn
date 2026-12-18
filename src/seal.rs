@@ -10,7 +10,7 @@ use crate::envelope::{
 use crate::padding::PaddingMode;
 use crate::sequence::SendSequence;
 
-pub(crate) const MAX_PLAINTEXT_LEN: usize = 60 * 1024;
+pub(crate) const MAX_PLAINTEXT_LEN: usize = 1024 * 1024 - 64;
 pub(crate) const MAX_PLAINTEXT_BYTES_PER_KEY: u64 = 1 << 30;
 
 // The complete encrypted envelope must fit inside one outer frame.

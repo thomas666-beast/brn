@@ -4,7 +4,7 @@ use std::fmt;
 const MAGIC: [u8; 4] = *b"BRN\x01";
 
 pub(crate) const HEADER_LEN: usize = 9;
-pub(crate) const MAX_BODY_LEN: u32 = 64 * 1024;
+pub(crate) const MAX_BODY_LEN: u32 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

@@ -16,6 +16,10 @@ pub(crate) struct DeadlineTcpStream {
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     deadline: Option<Instant>,
+    /// Socket timeouts currently applied, so unchanged values are not
+    /// re-sent to the kernel on every read and write.
+    applied_read: Option<Duration>,
+    applied_write: Option<Duration>,
 }
 
 impl DeadlineTcpStream {
@@ -36,6 +40,8 @@ impl DeadlineTcpStream {
             read_timeout: None,
             write_timeout: None,
             deadline: None,
+            applied_read: None,
+            applied_write: None,
         })
     }
 
@@ -118,7 +124,10 @@ impl DeadlineTcpStream {
 impl Read for DeadlineTcpStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let timeout = self.next_read_timeout()?;
-        self.socket.set_read_timeout(Some(timeout))?;
+        if needs_update(self.applied_read, timeout) {
+            self.socket.set_read_timeout(Some(timeout))?;
+            self.applied_read = Some(timeout);
+        }
         self.socket.read(buffer)
     }
 }
@@ -126,14 +135,41 @@ impl Read for DeadlineTcpStream {
 impl Write for DeadlineTcpStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let timeout = self.next_write_timeout()?;
-        self.socket.set_write_timeout(Some(timeout))?;
+        if needs_update(self.applied_write, timeout) {
+            self.socket.set_write_timeout(Some(timeout))?;
+            self.applied_write = Some(timeout);
+        }
         self.socket.write(buffer)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         let timeout = self.next_write_timeout()?;
-        self.socket.set_write_timeout(Some(timeout))?;
+        if needs_update(self.applied_write, timeout) {
+            self.socket.set_write_timeout(Some(timeout))?;
+            self.applied_write = Some(timeout);
+        }
         self.socket.flush()
+    }
+}
+
+/// Whether the kernel timeout must be changed to honour `wanted`.
+///
+/// An applied timeout that is not shorter than `wanted` and exceeds it
+/// by at most a few milliseconds is kept: the operation can never time
+/// out early, and may overrun the budget only by that small slack.
+/// This avoids one setsockopt syscall per read/write during bulk I/O.
+fn needs_update(applied: Option<Duration>, wanted: Duration) -> bool {
+    const MAX_SLACK: Duration = Duration::from_millis(5);
+
+    match applied {
+        None => true,
+        Some(applied) => {
+            if applied < wanted {
+                return true;
+            }
+
+            applied - wanted > (wanted / 32).min(MAX_SLACK)
+        }
     }
 }
 

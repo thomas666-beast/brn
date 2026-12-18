@@ -215,6 +215,16 @@ impl FileTransferService {
         Ok(connection)
     }
 
+    /// Processes one already-received file-transfer request body.
+    ///
+    /// Lets a multi-connection server hold its shared service lock only
+    /// for this step, never while waiting on the network. The caller
+    /// must have authorized `owner` and obtained `body` from that
+    /// owner's authenticated connection. Returns the encoded response.
+    pub fn handle_request(&mut self, owner: &ClientIdentity, body: &[u8]) -> io::Result<Vec<u8>> {
+        self.process_request(owner, body)
+    }
+
     /// Applies available background-verification results without waiting.
     ///
     /// Does not start a timer or block awaiting a verification result.

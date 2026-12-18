@@ -17,8 +17,14 @@ const META: &[u8] = b"BRND1M";
 const CHUNK: &[u8] = b"BRND1C";
 const CHUNK_LEN: usize = 32 * 1024;
 const MAX_NAME: usize = 128;
-const ROTATE_AFTER: u64 = 128;
-const CAPACITY_BYTES: u64 = 64 * 1024;
+/// Large-chunk request: the v1 chunk request plus a 4-byte length.
+/// v1 requests (62 bytes) keep their fixed 32 KiB chunk for old peers.
+const LARGE_CHUNK_LEN: usize = 256 * 1024;
+const V1_REQUEST_LEN: usize = 62;
+const V2_REQUEST_LEN: usize = 66;
+/// Reconnect only because of key capacity, not a small exchange count.
+const ROTATE_AFTER: u64 = 1 << 16;
+const CAPACITY_BYTES: u64 = 512 * 1024;
 
 /// Metadata for one immutable downloadable object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +160,8 @@ impl DownloadCatalog {
         }
         let meta = request.starts_with(META);
         let chunk = request.starts_with(CHUNK);
-        if (!meta && !chunk) || request.len() != if meta { 22 } else { 62 } {
+        let chunk_len = request.len() == V1_REQUEST_LEN || request.len() == V2_REQUEST_LEN;
+        if (!meta && !chunk) || (meta && request.len() != 22) || (chunk && !chunk_len) {
             return Err(invalid("invalid download request"));
         }
         let mut id = [0_u8; 16];
@@ -186,7 +193,18 @@ impl DownloadCatalog {
         if offset >= entry.info.size {
             return Err(invalid("download offset out of range"));
         }
-        let length = (entry.info.size - offset).min(CHUNK_LEN as u64) as usize;
+        let limit = if request.len() == V2_REQUEST_LEN {
+            let mut encoded = [0_u8; 4];
+            encoded.copy_from_slice(&request[62..66]);
+            let requested = u32::from_be_bytes(encoded) as usize;
+            if requested == 0 {
+                return Err(invalid("invalid download chunk length"));
+            }
+            requested.min(LARGE_CHUNK_LEN)
+        } else {
+            CHUNK_LEN
+        };
+        let length = (entry.info.size - offset).min(limit as u64) as usize;
         let mut response = vec![0_u8; 9 + length];
         response[0] = b'D';
         response[1..9].copy_from_slice(&encoded_offset);
@@ -277,6 +295,8 @@ where
     }
     let mut exchanges = 1_u64;
     let mut offset = 0_u64;
+    // Try large chunks first; fall back once if the peer is an older server.
+    let mut chunk_len = LARGE_CHUNK_LEN;
     let mut context = digest::Context::new(&digest::SHA256);
     while offset < info.size {
         let usable =
@@ -294,8 +314,28 @@ where
         request.extend_from_slice(&id);
         request.extend_from_slice(&info.sha256);
         request.extend_from_slice(&offset.to_be_bytes());
-        let response = connection.request(&request, budget)?;
-        let expected = (info.size - offset).min(CHUNK_LEN as u64) as usize;
+        if chunk_len != CHUNK_LEN {
+            request.extend_from_slice(&(chunk_len as u32).to_be_bytes());
+        }
+        let response = match connection.request(&request, budget) {
+            Ok(response) => response,
+            Err(error) if offset == 0 && chunk_len != CHUNK_LEN => {
+                // An older server rejects the large-chunk request and
+                // closes. Reconnect and use the original 32 KiB chunks.
+                let _ = error;
+                chunk_len = CHUNK_LEN;
+                connection.close();
+                connection = connect()?;
+                ensure_capacity(&mut connection, required_lifetime)?;
+                if metadata(&mut connection, id, budget)? != info {
+                    return Err(invalid_data("download metadata changed after reconnect"));
+                }
+                exchanges = 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let expected = (info.size - offset).min(chunk_len as u64) as usize;
         if response.len() != 9 + expected
             || response[0] != b'D'
             || response[1..9] != offset.to_be_bytes()

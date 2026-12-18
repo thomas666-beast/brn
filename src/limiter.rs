@@ -64,7 +64,7 @@ impl ConnectionLimiter {
         let maximum = self.maximum;
 
         self.active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < maximum).then_some(active + 1)
             })
             .ok()

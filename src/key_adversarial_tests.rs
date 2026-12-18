@@ -456,11 +456,11 @@ fn server_final_confirmation_write_and_flush_failures_never_return_epoch() {
     for flush in [false, true] {
         let (mut stream, observed) = probe(Vec::new());
         stream.reply = Some(ReplyMode::Good);
-        // Each nonempty frame uses one header write and one body write.
+        // Each frame is written with a single coalesced write (header + body).
         if flush {
             stream.fail_flush = Some(2);
         } else {
-            stream.fail_write = Some(3);
+            stream.fail_write = Some(2);
         }
         let mut session = at_state(stream, 3);
         assert_eq!(
