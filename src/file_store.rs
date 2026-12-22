@@ -347,7 +347,7 @@ impl UploadStore {
             return Err(UploadErrorCode::Unavailable);
         };
 
-        match file.append_synced(offset, bytes) {
+        match file.append(offset, bytes) {
             Ok(end) if end == expected_end => {}
             Ok(_) | Err(_) => {
                 entry.failure = Some(UploadErrorCode::Unavailable);

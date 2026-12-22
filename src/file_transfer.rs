@@ -49,9 +49,9 @@ pub struct FileCleanupReport {
 /// Chunks are sequential. The server accepts a chunk only at the
 /// upload's current confirmed offset and within its declared size.
 ///
-/// Before returning a successful chunk response, the server writes
-/// the chunk, successfully calls `File::sync_all`, and commits the
-/// confirmed offset in memory.
+/// The server writes the chunk and commits the confirmed offset in
+/// memory. Data is flushed to disk once, before whole-file verification
+/// begins, so Complete (not Progress) is the durability point.
 ///
 /// This is not a restart-recovery guarantee. Upload ownership,
 /// expected digest, confirmed offsets, and lifecycle metadata are

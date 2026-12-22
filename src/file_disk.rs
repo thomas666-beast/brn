@@ -70,7 +70,22 @@ impl UploadFile {
     ///
     /// A failed write can leave an unconfirmed partial tail on disk.
     /// Recovery must not infer a confirmed offset from file length.
+    /// Writes one bounded chunk and synchronizes it before confirming.
+    #[cfg(test)]
     pub(crate) fn append_synced(&mut self, offset: u64, bytes: &[u8]) -> io::Result<u64> {
+        self.append_inner(offset, bytes, true)
+    }
+
+    /// Writes one bounded chunk without flushing to disk.
+    ///
+    /// The confirmed offset means "written to the operating system".
+    /// Durability is established once, by `measure_sha256`, which calls
+    /// `sync_all` before hashing. Never treat an unsynced offset as durable.
+    pub(crate) fn append(&mut self, offset: u64, bytes: &[u8]) -> io::Result<u64> {
+        self.append_inner(offset, bytes, false)
+    }
+
+    fn append_inner(&mut self, offset: u64, bytes: &[u8], sync: bool) -> io::Result<u64> {
         self.ensure_usable()?;
 
         if bytes.is_empty() || bytes.len() > MAX_CHUNK_LEN {
@@ -108,15 +123,17 @@ impl UploadFile {
 
             write_result?;
 
-            #[cfg(test)]
-            let sync_started = std::time::Instant::now();
+            if sync {
+                #[cfg(test)]
+                let sync_started = std::time::Instant::now();
 
-            let sync_result = self.sync_chunk();
+                let sync_result = self.sync_chunk();
 
-            #[cfg(test)]
-            record_chunk_io_for_test(true, sync_started.elapsed());
+                #[cfg(test)]
+                record_chunk_io_for_test(true, sync_started.elapsed());
 
-            sync_result?;
+                sync_result?;
+            }
 
             Ok(end)
         })();
@@ -132,7 +149,6 @@ impl UploadFile {
             }
         }
     }
-
     /// Reads the current file with a bounded buffer and hashes it.
     ///
     /// Returns the measured size and SHA-256 digest.
@@ -167,7 +183,7 @@ impl UploadFile {
         }
 
         // Also synchronize an empty file before final verification.
-        self.file.sync_all()?;
+        self.sync_chunk()?;
         self.file.seek(SeekFrom::Start(0))?;
 
         let mut context = digest::Context::new(&digest::SHA256);
@@ -553,5 +569,21 @@ mod tests {
 
         assert_eq!(upload.confirmed_len(), 3);
         assert_eq!(fs::read(&path).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn unsynced_append_does_not_flush_and_measurement_does() {
+        let directory = TestDirectory::new();
+        let mut upload = UploadFile::create(&directory.file()).unwrap();
+
+        upload.fail_sync = true;
+
+        // A plain append never reaches the flush.
+        assert_eq!(upload.append(0, b"abc").unwrap(), 3);
+        assert!(upload.fail_sync);
+
+        // The final flush happens in measurement and its failure is terminal.
+        assert!(upload.measure_sha256().is_err());
+        assert!(upload.failed);
     }
 }
