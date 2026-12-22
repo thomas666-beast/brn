@@ -9,6 +9,10 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::time::Duration;
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::thread;
+
 use aws_lc_rs::digest;
 
 use crate::{ClientIdentity, ReadyClient};
@@ -126,6 +130,65 @@ impl DownloadCatalog {
         }
         let mut sha256 = [0_u8; 32];
         sha256.copy_from_slice(context.finish().as_ref());
+        let info = DownloadInfo {
+            size,
+            sha256,
+            original_name: original_name.to_owned(),
+        };
+        self.entries.insert(
+            id,
+            Entry {
+                owner,
+                file,
+                info: info.clone(),
+            },
+        );
+        self.bytes = reserved;
+        Ok(info)
+    }
+
+    /// Fails fast when a file of `size` bytes would not fit.
+    pub fn check_capacity(&self, size: u64) -> io::Result<()> {
+        if self.entries.len() >= self.max_files {
+            return Err(io::Error::other("download catalog file limit exceeded"));
+        }
+        self.bytes
+            .checked_add(size)
+            .filter(|total| *total <= self.max_bytes)
+            .ok_or_else(|| io::Error::other("download catalog byte limit exceeded"))?;
+        Ok(())
+    }
+
+    /// Registers a file whose size and SHA-256 were computed earlier
+    /// (see `hash_file`), without reading it again. Clients still verify
+    /// the SHA-256 on download, so a wrong record is detected, not served silently.
+    pub fn register_hashed(
+        &mut self,
+        owner: ClientIdentity,
+        id: [u8; 16],
+        original_name: &str,
+        file: File,
+        size: u64,
+        sha256: [u8; 32],
+    ) -> io::Result<DownloadInfo> {
+        if self.entries.contains_key(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "download ID exists",
+            ));
+        }
+        self.check_capacity(size)?;
+        if original_name.is_empty()
+            || original_name.len() > MAX_NAME
+            || original_name.chars().any(char::is_control)
+        {
+            return Err(invalid("invalid original filename metadata"));
+        }
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != size {
+            return Err(invalid_data("file length differs from its recorded size"));
+        }
+        let reserved = self.bytes + size; // check_capacity guarantees no overflow
         let info = DownloadInfo {
             size,
             sha256,
@@ -268,7 +331,7 @@ fn metadata(
 /// This initial helper supports connection rotation during a running download,
 /// not persisted checkpoints or cross-process resume.
 pub fn download_to<C>(
-    mut connect: C,
+    connect: C,
     id: [u8; 16],
     output: &mut File,
     max_size: u64,
@@ -276,6 +339,22 @@ pub fn download_to<C>(
 ) -> io::Result<DownloadInfo>
 where
     C: FnMut() -> io::Result<ReadyClient>,
+{
+    download_to_with_progress(connect, id, output, max_size, budget, |_, _| {})
+}
+
+/// Same as `download_to`, calling `progress(done, total)` after each chunk.
+pub fn download_to_with_progress<C, P>(
+    mut connect: C,
+    id: [u8; 16],
+    output: &mut File,
+    max_size: u64,
+    budget: Duration,
+    mut progress: P,
+) -> io::Result<DownloadInfo>
+where
+    C: FnMut() -> io::Result<ReadyClient>,
+    P: FnMut(u64, u64),
 {
     let required_lifetime = budget
         .checked_add(Duration::from_secs(5))
@@ -293,6 +372,9 @@ where
     if info.size > max_size {
         return Err(invalid("download exceeds application size limit"));
     }
+
+    progress(0, info.size);
+
     let mut exchanges = 1_u64;
     let mut offset = 0_u64;
     // Try large chunks first; fall back once if the peer is an older server.
@@ -346,6 +428,7 @@ where
         context.update(&response[9..]);
         offset += expected as u64;
         exchanges += 1;
+        progress(offset, info.size);
     }
     connection.close();
     if context.finish().as_ref() != info.sha256 || output.metadata()?.len() != info.size {
@@ -353,6 +436,257 @@ where
     }
     output.sync_all()?;
     Ok(info)
+}
+
+/// Size and SHA-256 of a regular file, with a fixed-size buffer.
+/// Call it outside any shared lock for large files.
+pub fn hash_file(file: &mut File) -> io::Result<(u64, [u8; 32])> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > u64::MAX / 8 {
+        return Err(invalid("invalid downloadable file"));
+    }
+    let size = metadata.len();
+    file.seek(SeekFrom::Start(0))?;
+    let mut context = digest::Context::new(&digest::SHA256);
+    let mut buffer = [0_u8; CHUNK_LEN];
+    let mut measured = 0_u64;
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            break;
+        }
+        measured = measured
+            .checked_add(count as u64)
+            .filter(|value| *value <= size)
+            .ok_or_else(|| invalid_data("file changed during hashing"))?;
+        context.update(&buffer[..count]);
+    }
+    if measured != size || file.metadata()?.len() != size {
+        return Err(invalid_data("file changed during hashing"));
+    }
+    let mut sha256 = [0_u8; 32];
+    sha256.copy_from_slice(context.finish().as_ref());
+    Ok((size, sha256))
+}
+
+const SEGMENT_LEN: u64 = 8 * 1024 * 1024;
+pub const MAX_PARALLEL_STREAMS: usize = 16;
+
+/// Downloads with several connections at once, each fetching different
+/// 8 MiB segments with positional writes, then verifies size and SHA-256.
+///
+/// `connect` must return fresh authenticated keys without an upload route,
+/// like `download_to`. `progress(done, total)` may be called from several
+/// threads. Errors may leave partial output; nothing is retried.
+pub fn download_parallel<C, P>(
+    connect: C,
+    id: [u8; 16],
+    output: &File,
+    max_size: u64,
+    budget: Duration,
+    streams: usize,
+    progress: P,
+) -> io::Result<DownloadInfo>
+where
+    C: Fn() -> io::Result<ReadyClient> + Sync,
+    P: Fn(u64, u64) + Sync,
+{
+    let required_lifetime = budget
+        .checked_add(Duration::from_secs(5))
+        .filter(|_| !budget.is_zero())
+        .ok_or_else(|| invalid("invalid download budget"))?;
+    let destination = output.metadata()?;
+    if !destination.is_file() || destination.len() != 0 {
+        return Err(invalid("download destination must be an empty regular file"));
+    }
+
+    let info = {
+        let mut connection = connect()?;
+        ensure_capacity(&mut connection, required_lifetime)?;
+        let info = metadata(&mut connection, id, budget)?;
+        connection.close();
+        info
+    };
+    if info.size > max_size {
+        return Err(invalid("download exceeds application size limit"));
+    }
+    output.set_len(info.size)?;
+    progress(0, info.size);
+
+    let segments = info.size.div_ceil(SEGMENT_LEN).max(1);
+    let workers = streams.clamp(1, MAX_PARALLEL_STREAMS).min(segments as usize);
+    let next = AtomicU64::new(0);
+    let done = AtomicU64::new(0);
+    let failed = AtomicBool::new(false);
+    let first_error: Mutex<Option<io::Error>> = Mutex::new(None);
+
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let result = download_worker(
+                    &connect, id, &info, output, budget, required_lifetime,
+                    &next, &done, &failed, &progress,
+                );
+                if let Err(error) = result {
+                    failed.store(true, Ordering::SeqCst);
+                    let mut slot = first_error.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(error);
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(error) = first_error.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(error);
+    }
+    verify_output(output, &info)?;
+    output.sync_all()?;
+    Ok(info)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_worker<C, P>(
+    connect: &C,
+    id: [u8; 16],
+    info: &DownloadInfo,
+    output: &File,
+    budget: Duration,
+    required_lifetime: Duration,
+    next: &AtomicU64,
+    done: &AtomicU64,
+    failed: &AtomicBool,
+    progress: &P,
+) -> io::Result<()>
+where
+    C: Fn() -> io::Result<ReadyClient>,
+    P: Fn(u64, u64),
+{
+    let mut connection: Option<ReadyClient> = None;
+    let mut exchanges = 0_u64;
+    let mut chunk_len = LARGE_CHUNK_LEN;
+    let mut large_proven = false;
+
+    loop {
+        if failed.load(Ordering::SeqCst) {
+            break;
+        }
+        let start = next.fetch_add(1, Ordering::SeqCst).saturating_mul(SEGMENT_LEN);
+        if start >= info.size {
+            break;
+        }
+        let end = start.saturating_add(SEGMENT_LEN).min(info.size);
+        let mut offset = start;
+
+        while offset < end {
+            if failed.load(Ordering::SeqCst) {
+                break;
+            }
+            let usable = match connection.as_mut() {
+                Some(c) => exchanges < ROTATE_AFTER && ensure_capacity(c, required_lifetime).is_ok(),
+                None => false,
+            };
+            if !usable {
+                if let Some(old) = connection.take() {
+                    old.close();
+                }
+                let mut fresh = connect()?;
+                ensure_capacity(&mut fresh, required_lifetime)?;
+                if metadata(&mut fresh, id, budget)? != *info {
+                    return Err(invalid_data("download metadata changed after reconnect"));
+                }
+                connection = Some(fresh);
+                exchanges = 1;
+            }
+            let active = connection.as_mut().expect("connection established above");
+
+            let mut request = CHUNK.to_vec();
+            request.extend_from_slice(&id);
+            request.extend_from_slice(&info.sha256);
+            request.extend_from_slice(&offset.to_be_bytes());
+            if chunk_len != CHUNK_LEN {
+                request.extend_from_slice(&(chunk_len as u32).to_be_bytes());
+            }
+            let response = match active.request(&request, budget) {
+                Ok(response) => response,
+                Err(_) if !large_proven && chunk_len != CHUNK_LEN => {
+                    // Older server: it rejected large chunks and closed.
+                    chunk_len = CHUNK_LEN;
+                    if let Some(old) = connection.take() {
+                        old.close();
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let expected = (info.size - offset).min(chunk_len as u64) as usize;
+            if response.len() != 9 + expected
+                || response[0] != b'D'
+                || response[1..9] != offset.to_be_bytes()
+            {
+                return Err(invalid_data("download chunk rejected or malformed"));
+            }
+            large_proven = true;
+            write_all_at(output, &response[9..], offset)?;
+            offset += expected as u64;
+            exchanges += 1;
+            let total_done = done.fetch_add(expected as u64, Ordering::SeqCst) + expected as u64;
+            progress(total_done, info.size);
+        }
+    }
+    if let Some(c) = connection.take() {
+        c.close();
+    }
+    Ok(())
+}
+
+fn verify_output(output: &File, info: &DownloadInfo) -> io::Result<()> {
+    let mut reader = output;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut context = digest::Context::new(&digest::SHA256);
+    let mut buffer = vec![0_u8; 1 << 20];
+    let mut total = 0_u64;
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        context.update(&buffer[..count]);
+    }
+    if total != info.size || context.finish().as_ref() != info.sha256 {
+        return Err(invalid_data("download size or SHA-256 mismatch"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buffer, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut buffer: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buffer.is_empty() {
+        let written = file.seek_write(buffer, offset)?;
+        if written == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write"));
+        }
+        buffer = &buffer[written..];
+        offset += written as u64;
+    }
+    Ok(())
 }
 
 fn ensure_capacity(connection: &mut ReadyClient, lifetime: Duration) -> io::Result<()> {
