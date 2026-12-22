@@ -40,3 +40,4 @@ Thumbs.db
 # Keep dependency lockfiles committed
 !/Cargo.lock
 !/fuzz/Cargo.lock
+Cargo.lock
