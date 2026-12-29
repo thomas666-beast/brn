@@ -21,8 +21,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
+      - run: bash scripts/generate-test-certs.sh --force
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features quic -- -D warnings
       - run: cargo test --locked
+      - run: cargo test --locked --features quic
 
   audit:
     # Known-vulnerability scan of the locked dependency tree.

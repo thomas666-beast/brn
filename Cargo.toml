@@ -1,18 +1,42 @@
 [package]
 name = "brn"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
-description = "Blocking authenticated TLS 1.3 client/server library with short-lived application encryption keys and sequential request/response exchanges"
+description = "Authenticated client/server library: blocking TLS 1.3 over TCP, and multiplexed QUIC"
 license = "MIT"
 repository = "https://github.com/thomas666-beast/brn"
 readme = "README.md"
 keywords = ["tls", "encryption", "networking", "rustls", "file-transfer"]
 categories = ["network-programming", "cryptography"]
 
+[features]
+default = []
+# `brn::quic`: multiplexed requests and streaming over QUIC
+quic = ["dep:quinn", "dep:tokio", "dep:socket2"]
+
 [dependencies]
+# 0.11.9 or later: earlier 0.11 releases had a denial of service around Retry
+quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
+socket2 = { version = "0.5", optional = true }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "time", "sync", "io-util"], optional = true }
 aws-lc-rs = "1.19.0"
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+rcgen = "0.13"
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "time", "sync", "io-util"] }
+
+[[example]]
+name = "quic_bench"
+required-features = ["quic"]
+
+[[test]]
+name = "quic"
+required-features = ["quic"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
